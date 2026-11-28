@@ -168,13 +168,18 @@
 /* Стили капсулы */
 .waveform-bar {
   width: 3px;
+  height: 16px;
   background: linear-gradient(to top, #8E52FF, #45A29E);
   border-radius: 9999px;
-  animation: pulse-waveform 1s infinite alternate;
+  transform-origin: center;
+  transform: scaleY(0.25);
+  @media (prefers-reduced-motion: no-preference) {
+    animation: pulse-waveform 1s infinite alternate;
+  }
 }
 @keyframes pulse-waveform {
-  0% { height: 4px; }
-  100% { height: 16px; }
+  0% { transform: scaleY(0.25); }
+  100% { transform: scaleY(1); }
 }
 .waveform-bar:nth-child(1) { animation-delay: 0.1s; }
 .waveform-bar:nth-child(2) { animation-delay: 0.3s; }
@@ -184,13 +189,46 @@
 .waveform-bar:nth-child(6) { animation-delay: 0.4s; }
 .waveform-bar:nth-child(7) { animation-delay: 0.1s; }
 
+/* Композиторная пульсация точки записи (без box-shadow repaint) */
 .pulse-dot {
-  animation: record-pulse 1.5s infinite;
+  position: relative;
+}
+.pulse-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background-color: rgba(240, 84, 84, 0.55);
+  pointer-events: none;
+  opacity: 0;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: record-pulse 1.5s ease-out infinite;
+  }
 }
 @keyframes record-pulse {
-  0% { box-shadow: 0 0 0 0 rgba(240, 84, 84, 0.4); }
-  70% { box-shadow: 0 0 0 6px rgba(240, 84, 84, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(240, 84, 84, 0); }
+  0% { transform: scale(1); opacity: 0.7; }
+  70% { transform: scale(2.6); opacity: 0; }
+  100% { transform: scale(2.6); opacity: 0; }
+}
+
+/* Отложенный рендер внеэкранных карточек истории (Efficient Background Processing) */
+.history-card-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 72px;
+}
+
+/* Полная остановка анимаций и backdrop-filter при скрытии / сворачивании окна в трей */
+body.window-hidden *,
+body.window-hidden *::before,
+body.window-hidden *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+body.window-hidden,
+body.window-hidden *,
+body.window-hidden [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 /* Стили тумблеров */

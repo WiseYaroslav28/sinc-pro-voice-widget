@@ -63,11 +63,14 @@ window.renderTtsWidget = function(container, isMain = false) {
         box-shadow: 0 0 10px rgba(255, 92, 92, 0.6) !important;
         text-shadow: 0 0 6px rgba(255, 92, 92, 0.8);
       }
-      /* Экономная GPU-анимация пульсации: статичный box-shadow + анимация только transform (0 Repaint на CPU/GPU) */
+      /* Экономная GPU-анимация пульсации: статичный box-shadow + анимация только transform/opacity (0 Repaint на CPU/GPU) */
       .play-pulse {
         box-shadow: 0 0 16px rgba(142,82,255,0.75) !important;
-        will-change: transform;
-        animation: play-pulse-glow 1.8s ease-in-out infinite;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .play-pulse {
+          animation: play-pulse-glow 1.8s ease-in-out infinite;
+        }
       }
       @keyframes play-pulse-glow {
         0%, 100% { transform: scale(1); }
@@ -75,35 +78,42 @@ window.renderTtsWidget = function(container, isMain = false) {
       }
       .pause-pulse {
         box-shadow: 0 0 16px rgba(255,209,102,0.8) !important;
-        will-change: transform;
-        animation: pause-pulse-glow 1.8s ease-in-out infinite;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .pause-pulse {
+          animation: pause-pulse-glow 1.8s ease-in-out infinite;
+        }
       }
       @keyframes pause-pulse-glow {
         0%, 100% { transform: scale(1); }
         50%       { transform: scale(1.06); }
       }
       .prebuffer-pulse {
-        will-change: transform, opacity;
-        animation: prebuffer-blink-glow 0.9s ease-in-out infinite !important;
+        background-color: #2563eb !important;
+        box-shadow: 0 0 14px rgba(37, 99, 235, 0.85), 0 0 6px rgba(123, 214, 209, 0.65) !important;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .prebuffer-pulse {
+          animation: prebuffer-blink-glow 0.9s ease-in-out infinite !important;
+        }
       }
       @keyframes prebuffer-blink-glow {
         0%, 100% {
-          background-color: #8e52ff;
-          box-shadow: 0 0 16px rgba(37, 99, 235, 0.95), 0 0 6px rgba(123, 214, 209, 0.7);
           transform: scale(1);
           opacity: 1;
         }
         50% {
-          background-color: #1d4ed8;
-          box-shadow: 0 0 6px rgba(37, 99, 235, 0.4);
           transform: scale(0.92);
           opacity: 0.55;
         }
       }
       #tts-widget-pause-badge.badge-pulse {
         box-shadow: 0 0 8px rgba(255,209,102,0.9);
-        will-change: transform;
-        animation: badge-glow 1.5s ease-in-out infinite;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        #tts-widget-pause-badge.badge-pulse {
+          animation: badge-glow 1.5s ease-in-out infinite;
+        }
       }
       @keyframes badge-glow {
         0%, 100% { transform: scale(1); }

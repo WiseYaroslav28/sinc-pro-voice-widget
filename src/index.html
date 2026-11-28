@@ -14,27 +14,43 @@
 
     <style>
       @keyframes play-pulse-anim {
-        0% { box-shadow: 0 0 0 0 rgba(142,82,255,0.7); }
-        70% { box-shadow: 0 0 0 10px rgba(142,82,255,0); }
-        100% { box-shadow: 0 0 0 0 rgba(142,82,255,0); }
+        0%, 100% { transform: scale(1); opacity: 1; }
+        50% { transform: scale(1.06); opacity: 0.9; }
       }
-      .play-pulse { animation: play-pulse-anim 2s infinite; }
+      .play-pulse {
+        box-shadow: 0 0 12px rgba(142,82,255,0.65);
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .play-pulse { animation: play-pulse-anim 2s ease-in-out infinite; }
+      }
       
-      /* Анимации бирюзового (воспроизведение) и жёлтого (пауза) мерцания для кнопки озвучки */
+      /* Композиторные анимации (transform/opacity, 0 repaint) для кнопки озвучки */
       @keyframes dash-play-pulse-glow {
-        0%, 100% { box-shadow: 0 0 4px rgba(123,214,209,0.4); border-color: rgba(123,214,209,0.4); }
-        50%       { box-shadow: 0 0 12px rgba(123,214,209,0.8); border-color: rgba(123,214,209,0.8); }
+        0%, 100% { transform: scale(1); opacity: 0.85; }
+        50%       { transform: scale(1.07); opacity: 1; }
       }
       .dash-play-pulse {
-        animation: dash-play-pulse-glow 1.5s infinite;
+        box-shadow: 0 0 10px rgba(123,214,209,0.7);
+        border-color: rgba(123,214,209,0.75);
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .dash-play-pulse {
+          animation: dash-play-pulse-glow 1.5s ease-in-out infinite;
+        }
       }
       
       @keyframes dash-pause-pulse-glow {
-        0%, 100% { box-shadow: 0 0 4px rgba(255,209,102,0.4); border-color: rgba(255,209,102,0.4); }
-        50%       { box-shadow: 0 0 12px rgba(255,209,102,0.8); border-color: rgba(255,209,102,0.8); }
+        0%, 100% { transform: scale(1); opacity: 0.85; }
+        50%       { transform: scale(1.07); opacity: 1; }
       }
       .dash-pause-pulse {
-        animation: dash-pause-pulse-glow 1.5s infinite;
+        box-shadow: 0 0 10px rgba(255,209,102,0.7);
+        border-color: rgba(255,209,102,0.75);
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .dash-pause-pulse {
+          animation: dash-pause-pulse-glow 1.5s ease-in-out infinite;
+        }
       }
 
       /* Стили для выезжающей кнопки Стоп в дашборде */
@@ -211,7 +227,7 @@
               <h1 class="font-bold text-[#d2bbff] tracking-tight text-[18px] leading-none sidebar-logo">SINC PRO</h1>
               <div class="flex items-center gap-1.5 mt-1 sidebar-subtext">
                 <p class="text-[9px] text-[#ccc3d8] uppercase tracking-wider">Audio Intelligence</p>
-                <span id="sidebar-version-badge" class="text-[9px] text-[#a377ff] font-semibold">v3.5.62</span>
+                <span id="sidebar-version-badge" class="text-[9px] text-[#a377ff] font-semibold">v3.5.63</span>
               </div>
             </div>
           </div>
@@ -1037,7 +1053,7 @@
               title="Нажмите, чтобы проверить обновления"
             >
               <span class="material-symbols-outlined text-[14px] text-[#a377ff]" id="dashboard-version-icon">verified</span>
-              <span id="dashboard-version-text" class="font-medium text-[#e4e1e9]">Версия 3.5.62</span>
+              <span id="dashboard-version-text" class="font-medium text-[#e4e1e9]">Версия 3.5.63</span>
               <span
                 id="dashboard-version-status"
                 class="text-[10px] px-1.5 py-0.5 rounded-full bg-[#7bd6d1]/15 text-[#7bd6d1] font-semibold border border-[#7bd6d1]/25 leading-none"
@@ -1120,12 +1136,15 @@
       let currentActiveEntry = null;
       let audioPlayerElement = null;
       let isPlaying = false;
+      let activeTabId = 'tab-dashboard';
+      let isMainWindowHidden = false;
 
       // Логика переключения вкладок
       const menuItems = document.querySelectorAll('.sidebar-item');
       const tabContents = document.querySelectorAll('.tab-content');
 
       function switchTab(tabId) {
+        activeTabId = tabId || 'tab-dashboard';
         menuItems.forEach(el => {
           el.classList.remove('active', 'text-[#d2bbff]', 'font-bold', 'border-r-2', 'border-[#d2bbff]', 'bg-[#1f1f24]');
           el.classList.add('text-[#ccc3d8]');
@@ -2587,9 +2606,9 @@
         await saveConfig(true);
       });
 
-      // Периодический heartbeat серверов раз в 15 секунд (только когда окно видимо)
+      // Периодический heartbeat серверов раз в 15 секунд (строго когда окно видимо и открыта вкладка Настроек)
       setInterval(() => {
-        if (!document.hidden && localAiServers && localAiServers.length > 0) {
+        if (!document.hidden && !isMainWindowHidden && activeTabId === 'tab-settings' && localAiServers && localAiServers.length > 0) {
           localAiServers.forEach(server => {
             checkServerHeartbeat(server.id, server.url);
           });
@@ -2695,6 +2714,9 @@
           isPlaying = false;
           playIcon.textContent = 'play_arrow';
           progressBar.style.width = "0%";
+          // Освобождаем base64 audio-буфер из DOM/декодера после окончания (повторный Play подгрузит его по dataset.audioPath)
+          audioPlayerElement.removeAttribute('src');
+          try { audioPlayerElement.load(); } catch (_) {}
           if (currentActiveEntry) {
             const mins = Math.floor(currentActiveEntry.duration_secs / 60);
             const secs = currentActiveEntry.duration_secs % 60;
@@ -2857,7 +2879,7 @@
 
 
           return `
-            <div class="rounded-xl border transition-all duration-200 overflow-hidden"
+            <div class="history-card-item rounded-xl border transition-all duration-200 overflow-hidden"
                  style="background: ${isError ? 'rgba(240,84,84,0.05)' : isExpanded ? '#1a1a22' : '#141419'};
                         border-color: ${isExpanded ? getPresetColor(entryPreset) + '40' : 'rgba(74,68,85,0.25)'};"
                  id="hcard-${entry.id}">
@@ -3026,11 +3048,39 @@
         }
       }
 
+      function releaseHistoryAudio() {
+        if (historyAudio) {
+          try {
+            historyAudio.pause();
+            historyAudio.removeAttribute('src');
+            historyAudio.load();
+          } catch (_) {}
+          historyAudio = null;
+        }
+        if (historyPlayingId) {
+          const prevIcon = document.getElementById(`hplay-icon-${historyPlayingId}`);
+          if (prevIcon) prevIcon.textContent = 'play_arrow';
+          historyPlayingId = null;
+        }
+      }
+
+      function releaseIdleDashboardAudio() {
+        if (audioPlayerElement && !isPlaying && audioPlayerElement.hasAttribute('src')) {
+          try {
+            audioPlayerElement.pause();
+            audioPlayerElement.removeAttribute('src');
+            audioPlayerElement.load();
+          } catch (_) {}
+        }
+        if (historyAudio && historyAudio.paused) {
+          releaseHistoryAudio();
+        }
+      }
+
       async function toggleHistoryPlay(id, audioPath) {
         const iconEl = document.getElementById(`hplay-icon-${id}`);
         if (historyPlayingId === id && historyAudio) {
-          historyAudio.pause();
-          historyPlayingId = null;
+          releaseHistoryAudio();
           if (iconEl) iconEl.textContent = 'play_arrow';
           return;
         }
@@ -3038,13 +3088,7 @@
           showToast('Для этой записи нет сохранённого аудиофайла', true);
           return;
         }
-        if (historyAudio) {
-          historyAudio.pause();
-          if (historyPlayingId) {
-            const prevIcon = document.getElementById(`hplay-icon-${historyPlayingId}`);
-            if (prevIcon) prevIcon.textContent = 'play_arrow';
-          }
-        }
+        releaseHistoryAudio();
         let audioSrc = audioPath;
         if (window.__TAURI__ && invoke) {
           try {
@@ -3054,23 +3098,29 @@
             return;
           }
         }
-        historyAudio = new Audio(audioSrc);
+        const audio = new Audio(audioSrc);
+        historyAudio = audio;
         historyPlayingId = id;
         if (iconEl) iconEl.textContent = 'pause';
         
-        historyAudio.addEventListener('timeupdate', () => {
-          if (historyAudio.duration && isFinite(historyAudio.duration)) {
-            const pct = (historyAudio.currentTime / historyAudio.duration) * 100;
+        audio.addEventListener('timeupdate', () => {
+          if (historyAudio === audio && audio.duration && isFinite(audio.duration)) {
+            const pct = (audio.currentTime / audio.duration) * 100;
             const progEl = document.getElementById(`hprogress-${id}`);
             if (progEl) progEl.style.width = `${pct}%`;
           }
         });
-        historyAudio.addEventListener('ended', () => {
-          historyPlayingId = null;
+        audio.addEventListener('ended', () => {
+          if (historyAudio === audio) {
+            releaseHistoryAudio();
+          }
           const curIcon = document.getElementById(`hplay-icon-${id}`);
           if (curIcon) curIcon.textContent = 'play_arrow';
         });
-        historyAudio.play().catch(e => console.error('Аудио ошибка:', e));
+        audio.play().catch(e => {
+          console.error('Аудио ошибка:', e);
+          if (historyAudio === audio) releaseHistoryAudio();
+        });
       }
 
       function copyHistoryText(entryId) {
@@ -4512,10 +4562,10 @@
       }
 
       // Инициализация при загрузке
-      window.__SINC_APP_VERSION__ = '3.5.62';
+      window.__SINC_APP_VERSION__ = '3.5.63';
 
       function syncAppVersionDisplays(version, isMock = false) {
-        const cleanVer = String(version || '3.5.62').trim();
+        const cleanVer = String(version || '3.5.63').trim();
         window.__SINC_APP_VERSION__ = cleanVer;
         const suffix = isMock ? ' (Mock)' : '';
 
@@ -4540,10 +4590,10 @@
             syncAppVersionDisplays(version, false);
           }).catch(err => {
             console.error("Failed to load app version:", err);
-            syncAppVersionDisplays('3.5.62', false);
+            syncAppVersionDisplays('3.5.63', false);
           });
         } else {
-          syncAppVersionDisplays('3.5.62', true);
+          syncAppVersionDisplays('3.5.63', true);
         }
 
         setupAudioPlayer();
@@ -4822,7 +4872,42 @@
           });
         }
         
-        document.getElementById('win-minimize').addEventListener('click', () => appWindow.minimize());
+        const setMainWindowHidden = (hidden) => {
+          isMainWindowHidden = !!hidden;
+          document.body.classList.toggle('window-hidden', isMainWindowHidden);
+          if (isMainWindowHidden) {
+            releaseIdleDashboardAudio();
+          }
+        };
+
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden) {
+            setMainWindowHidden(true);
+          }
+        });
+
+        // Efficient Background Processing: слушаем contentvisibilityautostatechange на карточках истории
+        const historyListContainer = document.getElementById('history-list');
+        if (historyListContainer) {
+          historyListContainer.addEventListener('contentvisibilityautostatechange', (event) => {
+            if (event.target && event.target.classList && event.target.classList.contains('history-card-item')) {
+              event.target.dataset.cvSkipped = event.skipped ? 'true' : 'false';
+            }
+          }, { capture: true });
+        }
+
+        window.__TAURI__.event.listen('window-visibility', (event) => {
+          const vis = !!(event && event.payload && event.payload.visible);
+          setMainWindowHidden(!vis);
+        });
+        if (appWindow && typeof appWindow.isVisible === 'function') {
+          appWindow.isVisible().then((vis) => setMainWindowHidden(!vis)).catch(() => {});
+        }
+
+        document.getElementById('win-minimize').addEventListener('click', () => {
+          setMainWindowHidden(true);
+          appWindow.minimize();
+        });
         document.getElementById('win-maximize').addEventListener('click', async () => {
           if (await appWindow.isMaximized()) {
             appWindow.unmaximize();
@@ -4832,12 +4917,14 @@
         });
         document.getElementById('win-close').addEventListener('click', () => {
           localStorage.setItem('main_window_visible', 'false');
+          setMainWindowHidden(true);
           appWindow.close();
         });
 
         // Слушаем события
         window.__TAURI__.event.listen('main-shown', async () => {
           localStorage.setItem('main_window_visible', 'true');
+          setMainWindowHidden(false);
           try {
             if (await appWindow.isMinimized()) {
               await appWindow.unminimize();
@@ -4849,6 +4936,7 @@
 
         window.__TAURI__.event.listen('open-settings', () => {
           localStorage.setItem('main_window_visible', 'true');
+          setMainWindowHidden(false);
           appWindow.show();
           appWindow.setFocus();
           switchTab('tab-settings');
@@ -4856,6 +4944,7 @@
 
         window.__TAURI__.event.listen('open-settings-api-key', () => {
           localStorage.setItem('main_window_visible', 'true');
+          setMainWindowHidden(false);
           appWindow.show();
           appWindow.setFocus();
           switchTab('tab-settings');
@@ -4873,6 +4962,7 @@
 
         window.__TAURI__.event.listen('open-history', () => {
           localStorage.setItem('main_window_visible', 'true');
+          setMainWindowHidden(false);
           appWindow.show();
           appWindow.setFocus();
           switchTab('tab-history');
@@ -5032,7 +5122,7 @@
           const modalNotes = document.getElementById('update-modal-notes');
           const modalSkipBtn = document.getElementById('update-modal-skip-btn');
           if (modalVerBadge) modalVerBadge.textContent = `v${update.version}`;
-          if (modalCurVer) modalCurVer.textContent = `v${window.__SINC_APP_VERSION__ || '3.5.62'}`;
+          if (modalCurVer) modalCurVer.textContent = `v${window.__SINC_APP_VERSION__ || '3.5.63'}`;
           if (modalNotes) modalNotes.textContent = formatUpdateNotesForModal(update.body);
           if (modalSkipBtn) modalSkipBtn.textContent = `Пропустить v${update.version}`;
         }
@@ -5204,7 +5294,7 @@
                 if (skippedVer !== update.version && !sessionDismissedVersions.has(update.version)) {
                   await invoke('show_update_popup', {
                     payload: {
-                      currentVersion: window.__SINC_APP_VERSION__ || '3.5.62',
+                      currentVersion: window.__SINC_APP_VERSION__ || '3.5.63',
                       newVersion: update.version,
                       notes: update.body || ''
                     }
@@ -5460,7 +5550,7 @@
             <div>
               <h3 class="text-sm font-semibold tracking-wide text-white" id="update-modal-title">Доступно обновление SincPro</h3>
               <div class="text-[11px] text-[#ccc3d8] flex items-center gap-1.5 mt-0.5">
-                <span id="update-modal-cur-ver">v3.5.62</span>
+                <span id="update-modal-cur-ver">v3.5.63</span>
                 <span>→</span>
                 <span id="update-modal-ver-badge" class="font-bold text-[#7bd6d1]">v—</span>
               </div>
@@ -5904,7 +5994,7 @@
               };
               const meta = typeMap[selectedType] || typeMap.bug;
               const fullTitle = `${meta.prefix} ${rawTitle}`;
-              const appVer = window.__SINC_APP_VERSION__ || '3.5.62';
+              const appVer = window.__SINC_APP_VERSION__ || '3.5.63';
 
               let reportText = `## ${meta.heading}\n\n${rawBody}`;
               if (includeDiag) {

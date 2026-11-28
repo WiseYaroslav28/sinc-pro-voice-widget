@@ -114,7 +114,6 @@
         opacity: 0;
         visibility: hidden;
         pointer-events: none;
-        will-change: opacity;
         -webkit-backface-visibility: hidden;
         backface-visibility: hidden;
         transition: opacity 200ms ease, visibility 0s linear 200ms;
@@ -127,12 +126,25 @@
         transition: opacity 200ms ease, visibility 0s linear 0s;
         z-index: 2;
       }
+      /* Полная остановка скрытых анимаций и backdrop-filter в неактивных состояниях (0% GPU в покое) */
+      .capsule-state:not(.active),
+      .capsule-state:not(.active) *,
+      .capsule-state:not(.active) *::before,
+      .capsule-state:not(.active) *::after {
+        animation-play-state: paused !important;
+        will-change: auto !important;
+      }
+      .capsule-state:not(.active) #active-pill,
+      .capsule-state:not(.active) #active-cancel-banner,
+      .capsule-state:not(.active) #active-error-banner {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+      }
 
-      /* GPU-слой для интерактивных элементов — предотвращает мерцание при :hover */
+      /* GPU-слой для интерактивных элементов — без постоянного will-change в простое */
       .gpu-layer {
         -webkit-backface-visibility: hidden;
         backface-visibility: hidden;
-        will-change: opacity, border-color;
       }
 
       /* ── Состояния отправки ────────────────────────────────────────── */
@@ -150,8 +162,12 @@
         position: absolute;
         top: 50%; left: 50%;
         margin: -3.5px 0 0 -3.5px;
-        animation: orbit 1.2s linear infinite;
         box-shadow: 0 0 8px rgba(142,82,255,0.8);
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .capsule-state.active .orbit-dot {
+          animation: orbit 1.2s linear infinite;
+        }
       }
       .orbit-dot:nth-child(2) { animation-delay: -0.4s; background: #45a29e; box-shadow: 0 0 8px rgba(69,162,158,0.8); }
       .orbit-dot:nth-child(3) { animation-delay: -0.8s; background: #d2bbff; box-shadow: 0 0 8px rgba(210,187,255,0.6); }
@@ -203,6 +219,8 @@
         filter: blur(7px);
         transform: scale(1);
         transition: opacity 0.06s linear, transform 0.06s ease-out;
+      }
+      #state-active.active #active-orb-aura {
         will-change: transform, opacity;
       }
 
@@ -334,17 +352,20 @@
       /* Новые CSS-классы для компактных состояний */
       /* ========================================= */
 
-      /* Отправка: пульсирующая градиентная рамка */
+      /* Отправка: композиторная пульсация (transform/opacity, без repaint box-shadow/border-color) */
       #active-pill.state-sending {
-        border-color: transparent;
-        box-shadow: 0 0 20px rgba(142, 82, 255, 0.5);
-        background: radial-gradient(circle, #1b1b25 70%, rgba(142, 82, 255, 0.2) 100%);
-        animation: pulse-border 1.5s infinite ease-in-out;
+        border-color: rgba(142, 82, 255, 0.65);
+        box-shadow: 0 0 22px rgba(142, 82, 255, 0.65);
+        background: radial-gradient(circle, #1b1b25 70%, rgba(142, 82, 255, 0.22) 100%);
       }
-      
+      @media (prefers-reduced-motion: no-preference) {
+        #state-active.active #active-pill.state-sending {
+          animation: pulse-border 1.5s infinite ease-in-out;
+        }
+      }
       @keyframes pulse-border {
-        0%, 100% { box-shadow: 0 0 15px rgba(142, 82, 255, 0.4); border-color: rgba(142, 82, 255, 0.3); }
-        50% { box-shadow: 0 0 25px rgba(142, 82, 255, 0.8); border-color: rgba(142, 82, 255, 0.7); }
+        0%, 100% { transform: scale(1); opacity: 0.88; }
+        50% { transform: scale(1.06); opacity: 1; }
       }
 
       /* Успех: зеленый Orb */
@@ -361,17 +382,20 @@
         box-shadow: 0 0 25px rgba(240, 84, 84, 0.8), inset 0 0 15px rgba(240, 84, 84, 0.3);
       }
 
-      /* Отмена: оранжево-красный пульсирующий Orb */
+      /* Отмена: оранжево-красный пульсирующий Orb (композиторный transform/opacity) */
       #active-pill.state-cancel-confirm {
         border-color: #f05454;
         background-color: rgba(240, 84, 84, 0.1);
-        box-shadow: 0 0 20px rgba(240, 84, 84, 0.6), inset 0 0 10px rgba(240, 84, 84, 0.2);
-        animation: cancel-pulse 0.8s infinite ease-in-out;
+        box-shadow: 0 0 22px rgba(240, 84, 84, 0.72), inset 0 0 10px rgba(240, 84, 84, 0.2);
       }
-      
+      @media (prefers-reduced-motion: no-preference) {
+        #state-active.active #active-pill.state-cancel-confirm {
+          animation: cancel-pulse 0.8s infinite ease-in-out;
+        }
+      }
       @keyframes cancel-pulse {
-        0%, 100% { transform: scale(1); box-shadow: 0 0 15px rgba(240, 84, 84, 0.5); }
-        50% { transform: scale(1.08); box-shadow: 0 0 25px rgba(240, 84, 84, 0.9); }
+        0%, 100% { transform: scale(1); opacity: 0.88; }
+        50% { transform: scale(1.08); opacity: 1; }
       }
 
       /* Показ аккуратной кнопки отмены при наведении во время отправки ИИ */
@@ -1622,11 +1646,15 @@
             // Гасим микрофон для разгрузки audiodg.exe
             closeMicrophoneStream();
             audioStream = null;
+            mediaRecorder = null;
           };
 
           mediaRecorder.start(500);
         } catch (err) {
           console.error(err);
+          closeMicrophoneStream();
+          audioStream = null;
+          mediaRecorder = null;
           playAudioCue('error');
           showToast('⚠️ Ошибка микрофона: устройство не найдено или доступ заблокирован в системе.', true);
           if (window.__TAURI__) {
@@ -1694,6 +1722,11 @@
         if (mediaRecorder && mediaRecorder.state !== 'inactive') {
           mediaRecorder.stop();
           await new Promise(resolve => setTimeout(resolve, 200));
+        } else {
+          stopVisualizer();
+          closeMicrophoneStream();
+          audioStream = null;
+          mediaRecorder = null;
         }
 
         if (hardDelete && invoke) {
@@ -2201,24 +2234,38 @@
           });
         }
 
-        // Мультимонитор polling: при magnet=ON и видимой капсуле (capsuleMode === 2) каждые 800ms смотрим на каком мониторе курсор
+        // Событийное переключение мониторов из Rust (заменяет 800ms JS setInterval — 0 IPC в простое)
         let _lastMonitorKey = null;
-        setInterval(async () => {
+        window.__TAURI__.event.listen('cursor-monitor-changed', async (event) => {
           if (capsuleMode !== 2 || !isCapsuleEnabled || !isMagnetEnabled || !invoke) return;
+          const mon = event && event.payload;
+          if (!mon) return;
           try {
-            const mon = await invoke('get_cursor_monitor');
             const key = `${mon.work_left},${mon.work_top},${mon.work_right},${mon.work_bottom}`;
             if (key !== _lastMonitorKey) {
               _lastMonitorKey = key;
-              // Обновляем scaleFactor для целевого монитора
               if (mon.scale_factor && mon.scale_factor > 0) cachedScaleFactor = mon.scale_factor;
-              // Перемещаем на новый монитор (не меняем currentState)
               await resizeToState(currentState === 'idle' ? 'idle'
                                 : currentState === 'hover' ? 'hover'
                                 : 'active');
             }
           } catch (_) {}
-        }, 800);
+        });
+
+        // Приостанавливаем анимации/backdrop-filter при скрытии окна капсулы
+        const syncCapsuleHiddenClass = (hidden) => {
+          document.body.classList.toggle('window-hidden', !!hidden);
+        };
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden) syncCapsuleHiddenClass(true);
+        });
+        window.__TAURI__.event.listen('window-visibility', (event) => {
+          const vis = !!(event && event.payload && event.payload.visible);
+          syncCapsuleHiddenClass(!vis);
+        });
+        if (appWindow && typeof appWindow.isVisible === 'function') {
+          appWindow.isVisible().then((vis) => syncCapsuleHiddenClass(!vis)).catch(() => {});
+        }
 
         container.addEventListener('mousedown', (e) => {
           // Если Магнит включён — перетаскивание заблокировано
@@ -2375,11 +2422,13 @@
           isCapsuleEnabled = (capsuleMode > 0);
           localStorage.setItem('capsuleMode', capsuleMode);
           if (capsuleMode === 2) {
+            document.body.classList.remove('window-hidden');
             if (appWindow) {
               appWindow.show().catch(() => {});
               initPosition();
             }
           } else {
+            document.body.classList.add('window-hidden');
             if (appWindow) {
               appWindow.hide().catch(() => {});
             }
@@ -2733,6 +2782,11 @@
         if (visualizerRafId) {
           clearInterval(visualizerRafId);
           visualizerRafId = null;
+        }
+        // Отключаем MediaStreamAudioSourceNode, чтобы не удерживать старый MediaStream в графе WebAudio
+        if (currentSource) {
+          try { currentSource.disconnect(); } catch (_) {}
+          currentSource = null;
         }
         // Сброс всех полос в прямую линию (тишина)
         const bars = document.querySelectorAll('.waveform-bar');

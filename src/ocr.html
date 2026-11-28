@@ -183,18 +183,23 @@
       cursor: pointer;
     }
 
-    /* Лазерная линия сканирования */
+    /* Лазерная линия сканирования (композиторный transform вместо layout top) */
     #laser-line {
       display: none;
       position: absolute;
+      top: 0;
       left: 0;
       width: 100%;
       height: 4px;
       background: linear-gradient(90deg, transparent, #8e52ff, #00d7ff, #8e52ff, transparent);
       box-shadow: 0 0 12px #8e52ff, 0 0 20px #00d7ff;
       z-index: 99;
-      animation: laser-move 2s ease-in-out infinite;
       pointer-events: none;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      #laser-line {
+        animation: laser-move 2s ease-in-out infinite;
+      }
     }
 
     /* Оверлей загрузки процесса распознавания */
@@ -226,7 +231,11 @@
       border: 3px solid rgba(142, 82, 255, 0.2);
       border-top-color: #8e52ff;
       border-radius: 50%;
-      animation: spin 1s linear infinite;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .spinner-loader {
+        animation: spin 1s linear infinite;
+      }
     }
 
     #loader-status {
@@ -253,9 +262,8 @@
     }
 
     @keyframes laser-move {
-      0% { top: 0%; }
-      50% { top: 100%; }
-      100% { top: 0%; }
+      0%, 100% { transform: translateY(0); }
+      50% { transform: translateY(calc(100vh - 4px)); }
     }
   </style>
 </head>

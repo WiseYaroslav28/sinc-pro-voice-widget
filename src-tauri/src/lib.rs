@@ -5279,6 +5279,8 @@ async fn show_capsule_window(app_handle: tauri::AppHandle) -> Result<(), String>
         }
         #[cfg(not(target_os = "windows"))]
         w.show().map_err(|e| e.to_string())?;
+        HIT_REGIONS_DIRTY.store(true, Ordering::Relaxed);
+        let _ = w.emit("window-visibility", serde_json::json!({ "visible": true }));
     }
     Ok(())
 }
@@ -5286,7 +5288,9 @@ async fn show_capsule_window(app_handle: tauri::AppHandle) -> Result<(), String>
 #[tauri::command]
 async fn hide_capsule_window(app_handle: tauri::AppHandle) -> Result<(), String> {
     if let Some(w) = app_handle.get_webview_window("capsule") {
+        let _ = w.emit("window-visibility", serde_json::json!({ "visible": false }));
         w.hide().map_err(|e| e.to_string())?;
+        HIT_REGIONS_DIRTY.store(true, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -5312,6 +5316,8 @@ async fn show_widget_window(app_handle: tauri::AppHandle) -> Result<(), String> 
         }
         #[cfg(not(target_os = "windows"))]
         w.show().map_err(|e| e.to_string())?;
+        HIT_REGIONS_DIRTY.store(true, Ordering::Relaxed);
+        let _ = w.emit("window-visibility", serde_json::json!({ "visible": true }));
         let _ = w.emit("widget-shown", ());
     }
     Ok(())
@@ -5320,7 +5326,9 @@ async fn show_widget_window(app_handle: tauri::AppHandle) -> Result<(), String> 
 #[tauri::command]
 async fn hide_widget_window(app_handle: tauri::AppHandle) -> Result<(), String> {
     if let Some(w) = app_handle.get_webview_window("widget") {
+        let _ = w.emit("window-visibility", serde_json::json!({ "visible": false }));
         w.hide().map_err(|e| e.to_string())?;
+        HIT_REGIONS_DIRTY.store(true, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -5380,6 +5388,7 @@ async fn show_ocr_window(app_handle: tauri::AppHandle) -> Result<(), String> {
             }
         }
         let _ = w.set_always_on_top(true);
+        let _ = w.emit("window-visibility", serde_json::json!({ "visible": true }));
         let _ = app_handle.emit("ocr-visibility-changed", true);
     }
     OCR_WINDOW_VISIBLE.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5390,6 +5399,7 @@ async fn show_ocr_window(app_handle: tauri::AppHandle) -> Result<(), String> {
 async fn hide_ocr_window(app_handle: tauri::AppHandle) -> Result<(), String> {
     println!("SINC PRO OCR: hide_ocr_window command called");
     if let Some(w) = app_handle.get_webview_window("ocr") {
+        let _ = w.emit("window-visibility", serde_json::json!({ "visible": false }));
         #[cfg(target_os = "windows")]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -11974,6 +11984,39 @@ static WINDOW_IGNORE_STATE: std::sync::LazyLock<Mutex<HashMap<String, bool>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static CUSTOM_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HIT_REGIONS_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn should_raise_overlay_topmost(
+    has_topmost_ex_style: bool,
+    fg_changed: bool,
+    elapsed_ms_since_last_raise: u64,
+) -> bool {
+    if !has_topmost_ex_style {
+        return true;
+    }
+    fg_changed && elapsed_ms_since_last_raise >= 350
+}
+
+fn compute_hit_test_sleep_ms(
+    any_overlay_visible: bool,
+    anchor_active: bool,
+    custom_drag_active: bool,
+    idle_ms: u64,
+) -> u64 {
+    if custom_drag_active {
+        return 25;
+    }
+    if !any_overlay_visible && !anchor_active {
+        return 250;
+    }
+    if idle_ms < 400 {
+        25
+    } else if idle_ms < 2000 {
+        100
+    } else {
+        250
+    }
+}
 
 fn point_in_rounded_rect(px: i32, py: i32, r: &PhysicalHitRect) -> bool {
     if px < r.x || px > r.x + r.width || py < r.y || py > r.y + r.height {
@@ -12320,46 +12363,42 @@ fn make_overlay_borderless(hwnd: isize) {
 
 #[cfg(target_os = "windows")]
 fn ensure_overlay_topmost(hwnd: isize) {
-    use winapi::um::processthreadsapi::GetCurrentProcessId;
     use winapi::um::winuser::{
-        GetWindow, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos,
-        GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, WS_EX_TOPMOST,
+        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
     };
 
     unsafe {
-        let ex_style = GetWindowLongW(hwnd as _, GWL_EXSTYLE) as u32;
-        let mut needs_topmost = (ex_style & WS_EX_TOPMOST) == 0;
+        SetWindowPos(
+            hwnd as _,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+}
 
-        if !needs_topmost {
-            let my_pid = GetCurrentProcessId();
-            let mut prev = GetWindow(hwnd as _, GW_HWNDPREV);
-            let mut steps = 0;
-            while !prev.is_null() && steps < 24 {
-                if IsWindowVisible(prev) != 0 {
-                    let mut prev_pid: u32 = 0;
-                    GetWindowThreadProcessId(prev, &mut prev_pid);
-                    if prev_pid != my_pid {
-                        needs_topmost = true;
-                        break;
-                    }
-                }
-                prev = GetWindow(prev, GW_HWNDPREV);
-                steps += 1;
-            }
-        }
+#[cfg(target_os = "windows")]
+fn ensure_overlay_topmost_if_needed(
+    hwnd: isize,
+    fg_changed: bool,
+    last_raise: &mut HashMap<isize, std::time::Instant>,
+) {
+    use winapi::um::winuser::{GetWindowLongW, GWL_EXSTYLE, WS_EX_TOPMOST};
 
-        if needs_topmost {
-            SetWindowPos(
-                hwnd as _,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
-        }
+    let ex_style = unsafe { GetWindowLongW(hwnd as _, GWL_EXSTYLE) as u32 };
+    let has_topmost = (ex_style & WS_EX_TOPMOST) != 0;
+    let now = std::time::Instant::now();
+    let elapsed_ms = last_raise
+        .get(&hwnd)
+        .map(|prev| now.saturating_duration_since(*prev).as_millis() as u64)
+        .unwrap_or(u64::MAX);
+
+    if should_raise_overlay_topmost(has_topmost, fg_changed, elapsed_ms) {
+        ensure_overlay_topmost(hwnd);
+        last_raise.insert(hwnd, now);
     }
 }
 
@@ -12435,9 +12474,6 @@ where
         fn GetAsyncKeyState(vKey: i32) -> i16;
     }
 
-    // Гарантируем, что оверлей всегда остается поверх панели задач (Shell_TrayWnd) и меню Пуск
-    ensure_overlay_topmost(hwnd);
-
     let rects_opt = {
         let guard = WINDOW_HIT_RECTS.lock().unwrap();
         guard.get(label).cloned()
@@ -12480,9 +12516,8 @@ where
         !inside
     };
 
-    set_ignore_cursor_events_hwnd(hwnd, should_ignore);
-
     if prev_ignore != Some(should_ignore) {
+        set_ignore_cursor_events_hwnd(hwnd, should_ignore);
         {
             let mut guard = WINDOW_IGNORE_STATE.lock().unwrap();
             guard.insert(label.to_string(), should_ignore);
@@ -12603,6 +12638,7 @@ async fn set_click_region(
             let mut guard = WINDOW_HIT_RECTS.lock().unwrap();
             guard.insert(label.clone(), phys_rects);
         }
+        HIT_REGIONS_DIRTY.store(true, Ordering::Relaxed);
 
         evaluate_overlay_hit_test(&label, hwnd, |event_name, payload| {
             let _ = window.emit(event_name, payload);
@@ -12778,6 +12814,7 @@ struct TargetWindowInfo {
     captured_at: std::time::Instant,
 }
 
+static ANCHOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ANCHOR_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ANCHOR_NEEDS_REFOCUS_CLICK: AtomicBool = AtomicBool::new(false);
 
@@ -12829,7 +12866,7 @@ fn resolve_edge_offset(
 }
 
 fn is_anchor_currently_active() -> bool {
-    ANCHOR_STATE.lock().map(|g| g.is_some()).unwrap_or(false)
+    ANCHOR_ACTIVE.load(Ordering::Relaxed)
 }
 
 #[cfg(target_os = "windows")]
@@ -13330,12 +13367,16 @@ fn get_anchor_hwnd(app: &tauri::AppHandle) -> Option<isize> {
 
 #[cfg(target_os = "windows")]
 fn clear_anchor_internal(app: &tauri::AppHandle, show_toast: bool) {
+    ANCHOR_ACTIVE.store(false, Ordering::SeqCst);
     if let Ok(mut guard) = ANCHOR_STATE.lock() {
         *guard = None;
     }
     ANCHOR_NEEDS_REFOCUS_CLICK.store(false, Ordering::SeqCst);
     if let Ok(mut geom) = ANCHOR_LAST_GEOM.lock() {
         *geom = (0, 0, 0, 0, false, false);
+    }
+    if let Some(w) = app.get_webview_window("anchor") {
+        let _ = w.emit("window-visibility", serde_json::json!({ "visible": false }));
     }
     if let Some(anchor_hwnd) = get_anchor_hwnd(app) {
         use winapi::um::winuser::{ShowWindow, SW_HIDE};
@@ -13354,6 +13395,7 @@ fn clear_anchor_internal(app: &tauri::AppHandle, show_toast: bool) {
 
 #[cfg(not(target_os = "windows"))]
 fn clear_anchor_internal(app: &tauri::AppHandle, show_toast: bool) {
+    ANCHOR_ACTIVE.store(false, Ordering::SeqCst);
     if let Ok(mut guard) = ANCHOR_STATE.lock() {
         *guard = None;
     }
@@ -13430,6 +13472,7 @@ fn pin_window_from_focus(app: &tauri::AppHandle, target_root: isize, target_focu
     if let Ok(mut guard) = ANCHOR_STATE.lock() {
         *guard = Some(info);
     }
+    ANCHOR_ACTIVE.store(true, Ordering::SeqCst);
     ANCHOR_NEEDS_REFOCUS_CLICK.store(false, Ordering::SeqCst);
     if let Ok(mut geom) = ANCHOR_LAST_GEOM.lock() {
         *geom = (0, 0, 0, 0, false, false);
@@ -13447,12 +13490,11 @@ fn pin_window_from_focus(app: &tauri::AppHandle, target_root: isize, target_focu
 }
 
 #[cfg(target_os = "windows")]
-fn update_last_external_fg_and_click_state(lbutton_down: bool) {
+fn update_last_external_fg_and_click_state(fg: isize, fg_changed: bool, lbutton_down: bool) {
     use winapi::shared::windef::{POINT, RECT};
-    use winapi::um::winuser::{GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowRect};
+    use winapi::um::winuser::{GetAncestor, GetCursorPos, GetWindowRect};
 
-    let fg = unsafe { GetForegroundWindow() as isize };
-    if fg != 0 && !is_own_process_hwnd(fg) {
+    if fg_changed && fg != 0 && !is_own_process_hwnd(fg) {
         if is_hwnd_insertable(fg) {
             let root = unsafe {
                 let r = GetAncestor(fg as _, 2) as isize;
@@ -13471,7 +13513,10 @@ fn update_last_external_fg_and_click_state(lbutton_down: bool) {
         }
     }
 
-    if lbutton_down && !ANCHOR_DRAG_ACTIVE.load(Ordering::Relaxed) {
+    if lbutton_down
+        && ANCHOR_ACTIVE.load(Ordering::Relaxed)
+        && !ANCHOR_DRAG_ACTIVE.load(Ordering::Relaxed)
+    {
         let check_info = ANCHOR_STATE
             .lock()
             .ok()
@@ -13500,7 +13545,7 @@ fn update_last_external_fg_and_click_state(lbutton_down: bool) {
 
 #[cfg(target_os = "windows")]
 fn sync_anchor_beacon_position(app: &tauri::AppHandle) {
-    if ANCHOR_DRAG_ACTIVE.load(Ordering::Relaxed) {
+    if !ANCHOR_ACTIVE.load(Ordering::Relaxed) || ANCHOR_DRAG_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
 
@@ -13899,6 +13944,7 @@ async fn start_anchor_pin_drag(app_handle: tauri::AppHandle, from_beacon: bool) 
                         if let Ok(mut guard) = ANCHOR_STATE.lock() {
                             *guard = Some(info);
                         }
+                        ANCHOR_ACTIVE.store(true, Ordering::SeqCst);
                         ANCHOR_NEEDS_REFOCUS_CLICK.store(false, Ordering::SeqCst);
                         if let Ok(mut g) = ANCHOR_LAST_GEOM.lock() {
                             *g = (0, 0, 0, 0, false, false);
@@ -14315,32 +14361,21 @@ pub struct CursorMonitorInfo {
     pub scale_factor: f64,
 }
 
-#[tauri::command]
 #[cfg(target_os = "windows")]
-fn get_cursor_monitor() -> Result<CursorMonitorInfo, String> {
+fn get_monitor_info_at_point(x: i32, y: i32) -> (isize, CursorMonitorInfo) {
     #[repr(C)]
-    #[derive(Default)]
     struct POINTL {
         x: i32,
         y: i32,
     }
 
     #[repr(C)]
+    #[derive(Default)]
     struct RECT {
         left: i32,
         top: i32,
         right: i32,
         bottom: i32,
-    }
-    impl Default for RECT {
-        fn default() -> Self {
-            RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            }
-        }
     }
 
     #[repr(C)]
@@ -14353,7 +14388,6 @@ fn get_cursor_monitor() -> Result<CursorMonitorInfo, String> {
 
     #[link(name = "user32")]
     extern "system" {
-        fn GetCursorPos(lp_point: *mut POINTL) -> i32;
         fn MonitorFromPoint(pt: POINTL, dw_flags: u32) -> isize;
         fn GetMonitorInfoW(h_monitor: isize, lp_mi: *mut MONITORINFO) -> i32;
     }
@@ -14361,9 +14395,7 @@ fn get_cursor_monitor() -> Result<CursorMonitorInfo, String> {
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
     unsafe {
-        let mut pt = POINTL::default();
-        GetCursorPos(&mut pt);
-        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let hmon = MonitorFromPoint(POINTL { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cb_size: std::mem::size_of::<MONITORINFO>() as u32,
             rc_monitor: RECT::default(),
@@ -14375,15 +14407,32 @@ fn get_cursor_monitor() -> Result<CursorMonitorInfo, String> {
         let mut dpi_x = 0;
         let mut dpi_y = 0;
         let _ = GetDpiForMonitor(hmon, 0, &mut dpi_x, &mut dpi_y);
-        let scale_factor = dpi_x as f64 / 96.0;
+        let scale_factor = if dpi_x > 0 { dpi_x as f64 / 96.0 } else { 1.0 };
 
-        Ok(CursorMonitorInfo {
-            work_left: mi.rc_work.left,
-            work_top: mi.rc_work.top,
-            work_right: mi.rc_work.right,
-            work_bottom: mi.rc_work.bottom,
-            scale_factor,
-        })
+        (
+            hmon,
+            CursorMonitorInfo {
+                work_left: mi.rc_work.left,
+                work_top: mi.rc_work.top,
+                work_right: mi.rc_work.right,
+                work_bottom: mi.rc_work.bottom,
+                scale_factor,
+            },
+        )
+    }
+}
+
+#[tauri::command]
+#[cfg(target_os = "windows")]
+fn get_cursor_monitor() -> Result<CursorMonitorInfo, String> {
+    use winapi::shared::windef::POINT;
+    use winapi::um::winuser::GetCursorPos;
+
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let (_hmon, info) = get_monitor_info_at_point(pt.x, pt.y);
+        Ok(info)
     }
 }
 
@@ -14479,6 +14528,7 @@ fn show_and_focus_main_window(app: &tauri::AppHandle) {
         }
 
         use tauri::Emitter;
+        let _ = w.emit("window-visibility", serde_json::json!({ "visible": true }));
         let _ = w.emit("main-shown", ());
     }
 }
@@ -14672,50 +14722,154 @@ pub fn run() {
                     }
                 }
 
-                // Легковесный нативный поток hit-test для плавающих оверлеев (widget, capsule и anchor).
-                // Заменяет JS-поллинг по IPC, гарантирует 0.0% нагрузки на CPU в простое,
-                // мгновенную кликабельность сквозь тень без мерцания и отсутствие белой плашки заголовка.
+                // Адаптивный нативный поток hit-test для плавающих оверлеев (widget, capsule и anchor).
+                // Заменяет JS-поллинг по IPC, спит 250 мс в простое (< 0.02% CPU), мгновенно ускоряется до 25 мс
+                // при движении мыши, НЕ спамит SetWindowPos(HWND_TOPMOST) на системных окнах Win11
+                // и сам отправляет событие смены монитора в capsule при переходе курсора.
                 let hit_app_handle = app.handle().clone();
                 std::thread::spawn(move || {
                     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                    use winapi::um::winuser::{IsWindowVisible, GetAsyncKeyState};
+                    use winapi::shared::windef::POINT;
+                    use winapi::um::winuser::{
+                        GetAsyncKeyState, GetCursorPos, GetForegroundWindow, IsWindowVisible,
+                    };
+
+                    let mut cached_overlays: [(&str, Option<(tauri::WebviewWindow, isize)>); 3] = [
+                        ("widget", None),
+                        ("capsule", None),
+                        ("anchor", None),
+                    ];
+                    let mut last_cursor_pt: Option<(i32, i32)> = None;
+                    let mut last_lbutton = false;
+                    let mut last_fg: isize = 0;
+                    let mut last_activity = std::time::Instant::now();
+                    let mut last_topmost_raise: HashMap<isize, std::time::Instant> = HashMap::new();
+                    let mut last_capsule_monitor: Option<(isize, i32, i32, i32, i32)> = None;
+                    let mut last_monitor_check = std::time::Instant::now();
+                    let mut sleep_ms: u64 = 100;
+                    let mut first_tick = true;
 
                     loop {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                        let lbutton_down = unsafe { (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 };
-                        unsafe {
-                            if lbutton_down
-                                || (GetAsyncKeyState(0x02) as u16 & 0x8000) != 0
-                                || (GetAsyncKeyState(0x04) as u16 & 0x8000) != 0
-                            {
-                                MOUSE_CLICKED_SINCE_KEY.store(true, Ordering::Relaxed);
-                            }
+                        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+
+                        let (lbutton_down, any_mouse_click) = unsafe {
+                            let l_state = GetAsyncKeyState(0x01) as u16;
+                            let r_state = GetAsyncKeyState(0x02) as u16;
+                            let m_state = GetAsyncKeyState(0x04) as u16;
+                            let l_down = (l_state & 0x8000) != 0;
+                            let clicked = !first_tick
+                                && (((l_state & 0x8001) != 0)
+                                    || ((r_state & 0x8001) != 0)
+                                    || ((m_state & 0x8001) != 0));
+                            (l_down, clicked)
+                        };
+                        first_tick = false;
+                        if any_mouse_click {
+                            MOUSE_CLICKED_SINCE_KEY.store(true, Ordering::Relaxed);
                         }
 
-                        // Отслеживаем последнее внешнее окно ввода и возможный клик мимо якоря внутри того же окна
-                        update_last_external_fg_and_click_state(lbutton_down);
+                        let mut pt = POINT { x: 0, y: 0 };
+                        let has_cursor = unsafe { GetCursorPos(&mut pt) != 0 };
+                        let cur_pt = (pt.x, pt.y);
+                        let cursor_moved = has_cursor && last_cursor_pt != Some(cur_pt);
+                        if has_cursor {
+                            last_cursor_pt = Some(cur_pt);
+                        }
 
-                        // Синхронизируем позицию визуального замочка-якоря с привязанным окном
-                        sync_anchor_beacon_position(&hit_app_handle);
+                        let lbutton_changed = lbutton_down != last_lbutton;
+                        last_lbutton = lbutton_down;
 
-                        for label in &["widget", "capsule", "anchor"] {
+                        let fg = unsafe { GetForegroundWindow() as isize };
+                        let fg_changed = fg != last_fg;
+                        if fg_changed {
+                            last_fg = fg;
+                        }
+
+                        let dirty = HIT_REGIONS_DIRTY.swap(false, Ordering::Relaxed);
+                        let custom_drag = CUSTOM_DRAG_ACTIVE.load(Ordering::Relaxed);
+                        let anchor_active = ANCHOR_ACTIVE.load(Ordering::Relaxed);
+
+                        let now = std::time::Instant::now();
+                        if cursor_moved || lbutton_changed || fg_changed || dirty || custom_drag {
+                            last_activity = now;
+                        }
+
+                        // Отслеживаем последнее внешнее окно ввода (только при смене fg) и клик мимо якоря (только при активном якоре)
+                        if fg_changed || (lbutton_down && anchor_active) {
+                            update_last_external_fg_and_click_state(fg, fg_changed, lbutton_down);
+                        }
+
+                        // Синхронизируем позицию визуального замочка-якоря с привязанным окном (быстрый return без блокировок если якоря нет)
+                        if anchor_active {
+                            sync_anchor_beacon_position(&hit_app_handle);
+                        }
+
+                        let mut any_overlay_visible = false;
+                        let need_hit_eval = cursor_moved || lbutton_changed || dirty || custom_drag;
+                        let external_fg_changed = fg_changed && fg != 0 && !is_own_process_hwnd(fg);
+
+                        for (label, cached_slot) in cached_overlays.iter_mut() {
                             if *label == "anchor" && ANCHOR_DRAG_ACTIVE.load(Ordering::Relaxed) {
                                 continue;
                             }
-                            if let Some(w) = hit_app_handle.get_webview_window(label) {
-                                if let Ok(handle) = w.window_handle() {
-                                    if let RawWindowHandle::Win32(win_handle) = handle.as_raw() {
-                                        let hwnd = win_handle.hwnd.get() as isize;
-                                        let visible = unsafe { IsWindowVisible(hwnd as _) != 0 };
-                                        if visible {
-                                            evaluate_overlay_hit_test(label, hwnd, |event_name, payload| {
-                                                let _ = w.emit(event_name, payload);
-                                            });
+                            if cached_slot.is_none() {
+                                if let Some(w) = hit_app_handle.get_webview_window(label) {
+                                    if let Ok(handle) = w.window_handle() {
+                                        if let RawWindowHandle::Win32(win_handle) = handle.as_raw() {
+                                            let hwnd = win_handle.hwnd.get() as isize;
+                                            *cached_slot = Some((w, hwnd));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((w, hwnd)) = cached_slot.as_ref() {
+                                let visible = unsafe { IsWindowVisible(*hwnd as _) != 0 };
+                                if visible {
+                                    any_overlay_visible = true;
+                                    // Поднимаем topmost ТОЛЬКО при смене внешнего активного окна (или потере флага WS_EX_TOPMOST)
+                                    if external_fg_changed || dirty {
+                                        ensure_overlay_topmost_if_needed(
+                                            *hwnd,
+                                            external_fg_changed,
+                                            &mut last_topmost_raise,
+                                        );
+                                    }
+                                    if need_hit_eval {
+                                        evaluate_overlay_hit_test(label, *hwnd, |event_name, payload| {
+                                            let _ = w.emit(event_name, payload);
+                                        });
+                                    }
+                                    // Событийное отслеживание монитора для капсулы (заменяет 800ms JS setInterval)
+                                    if *label == "capsule"
+                                        && cursor_moved
+                                        && CAPSULE_ENABLED.load(Ordering::Relaxed) == 2
+                                        && now.saturating_duration_since(last_monitor_check).as_millis() >= 250
+                                    {
+                                        last_monitor_check = now;
+                                        let (hmon, mon_info) = get_monitor_info_at_point(cur_pt.0, cur_pt.1);
+                                        let mon_key = (
+                                            hmon,
+                                            mon_info.work_left,
+                                            mon_info.work_top,
+                                            mon_info.work_right,
+                                            mon_info.work_bottom,
+                                        );
+                                        if last_capsule_monitor != Some(mon_key) {
+                                            last_capsule_monitor = Some(mon_key);
+                                            let _ = w.emit("cursor-monitor-changed", &mon_info);
                                         }
                                     }
                                 }
                             }
                         }
+
+                        let idle_ms = now.saturating_duration_since(last_activity).as_millis() as u64;
+                        sleep_ms = compute_hit_test_sleep_ms(
+                            any_overlay_visible,
+                            anchor_active,
+                            custom_drag,
+                            idle_ms,
+                        );
                     }
                 });
             }
@@ -14755,12 +14909,16 @@ pub fn run() {
                                 #[cfg(target_os = "windows")]
                                 ensure_webview_window_borderless(&w);
                                 let _ = w.set_focus();
+                                HIT_REGIONS_DIRTY.store(true, Ordering::Relaxed);
+                                let _ = w.emit("window-visibility", serde_json::json!({ "visible": true }));
+                                let _ = w.emit("widget-shown", ());
                             }
                         }
                         "show_ocr" => {
                             if let Some(w) = app.get_webview_window("ocr") {
                                 let _ = w.show();
                                 let _ = w.set_focus();
+                                let _ = w.emit("window-visibility", serde_json::json!({ "visible": true }));
                             }
                         }
                         _ => {}
@@ -14877,9 +15035,24 @@ pub fn run() {
             retranscribe_history_entry
         ])
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let _ = window.emit("window-visibility", serde_json::json!({ "visible": false }));
+                    let _ = window.hide();
+                }
+                tauri::WindowEvent::Resized(_) => {
+                    if let Ok(minimized) = window.is_minimized() {
+                        let visible = !minimized && window.is_visible().unwrap_or(true);
+                        let _ = window.emit("window-visibility", serde_json::json!({ "visible": visible }));
+                    }
+                }
+                tauri::WindowEvent::Focused(true) => {
+                    if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+                        let _ = window.emit("window-visibility", serde_json::json!({ "visible": true }));
+                    }
+                }
+                _ => {}
             }
         })
         .run(tauri::generate_context!())
@@ -15602,5 +15775,25 @@ mod layout_tests {
             Some("gemini-3.5-flash"),
         );
         assert_eq!(explicit_order.first().map(|s| s.as_str()), Some("gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn test_idle_hit_test_sleep_and_topmost_throttling() {
+        // 1. В простое без активного окна и без смены fg НЕ спамим SetWindowPos(HWND_TOPMOST)
+        assert!(!should_raise_overlay_topmost(true, false, 10_000));
+        // 2. Если ОС сняла WS_EX_TOPMOST — восстанавливаем немедленно даже без смены fg
+        assert!(should_raise_overlay_topmost(false, false, 0));
+        // 3. При смене fg уважаем cooldown 350 мс, чтобы не устраивать шторм SetWindowPos
+        assert!(!should_raise_overlay_topmost(true, true, 120));
+        assert!(should_raise_overlay_topmost(true, true, 350));
+        assert!(should_raise_overlay_topmost(true, true, 5_000));
+
+        // 4. Адаптивный интервал сна hit-test потока
+        assert_eq!(compute_hit_test_sleep_ms(false, false, false, 0), 250);
+        assert_eq!(compute_hit_test_sleep_ms(true, false, false, 50), 25);
+        assert_eq!(compute_hit_test_sleep_ms(true, false, false, 600), 100);
+        assert_eq!(compute_hit_test_sleep_ms(true, false, false, 2_500), 250);
+        assert_eq!(compute_hit_test_sleep_ms(false, true, false, 100), 25);
+        assert_eq!(compute_hit_test_sleep_ms(false, false, true, 10_000), 25);
     }
 }

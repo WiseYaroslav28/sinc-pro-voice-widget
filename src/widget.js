@@ -34,8 +34,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const widgetMode = config.widget_mode !== undefined ? config.widget_mode : 2;
         await initPosition(config);
         if (isMinimized || widgetMode === 0 || widgetMode === 1) {
+          document.body.classList.add('window-hidden');
           appWindow.hide().catch(console.error);
         } else {
+          document.body.classList.remove('window-hidden');
           appWindow.show().catch(console.error);
         }
       }).catch(async (err) => {
@@ -43,8 +45,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const widgetMode = parseInt(localStorage.getItem('widgetMode') || '2', 10);
         await initPosition();
         if (isMinimized || widgetMode === 0 || widgetMode === 1) {
+          document.body.classList.add('window-hidden');
           appWindow.hide().catch(console.error);
         } else {
+          document.body.classList.remove('window-hidden');
           appWindow.show().catch(console.error);
         }
       });
@@ -52,8 +56,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const widgetMode = parseInt(localStorage.getItem('widgetMode') || '2', 10);
       await initPosition();
       if (widgetMode === 0 || widgetMode === 1) {
+        document.body.classList.add('window-hidden');
         appWindow.hide().catch(console.error);
       } else {
+        document.body.classList.remove('window-hidden');
         appWindow.show().catch(console.error);
       }
     });
@@ -541,8 +547,18 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }).catch(()=>{});
 
+    // Останавливаем анимации и blur при скрытии окна виджета
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) document.body.classList.add('window-hidden');
+    });
+    listen('window-visibility', (event) => {
+      const vis = !!(event && event.payload && event.payload.visible);
+      document.body.classList.toggle('window-hidden', !vis);
+    });
+
     // При показе окна принудительно переприменяем позицию и регион кликов после завершения анимаций DWM
     listen('widget-shown', async () => {
+      document.body.classList.remove('window-hidden');
       emit('widget-mode-changed', 2);
       if (!isPositionInitialized) {
         await initPosition();

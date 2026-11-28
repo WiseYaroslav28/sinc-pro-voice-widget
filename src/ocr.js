@@ -79,9 +79,24 @@ const sentenceColors = [
   '#00D7FF', '#FF0055', '#00FF66', '#FFD700', '#FF00FF', '#00FFFF', '#FF5500', '#A020F0'
 ];
 
+// Стартуем в режиме пониженного энергопотребления пока оверлей скрыт
+document.body.classList.add('window-hidden');
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) document.body.classList.add('window-hidden');
+});
+listen('window-visibility', (event) => {
+  const vis = !!(event && event.payload && event.payload.visible);
+  document.body.classList.toggle('window-hidden', !vis);
+  if (!vis) {
+    stopLoader();
+  }
+});
+
 // Управление окном
 document.getElementById('btn-close').addEventListener('click', async () => {
   isOcrOverlayVisible = false;
+  document.body.classList.add('window-hidden');
+  stopLoader();
   await appWindow.hide();
   await emit('ocr-visibility-changed', false);
   clearCanvas(true);
@@ -90,21 +105,24 @@ document.getElementById('btn-close').addEventListener('click', async () => {
 // Слушаем триггер запуска оверлея
 listen('ocr-action-trigger', async () => {
   isOcrOverlayVisible = true;
+  document.body.classList.remove('window-hidden');
   await startSelectionMode();
 });
 
 // Слушаем изменение видимости окна оверлея
 listen('ocr-visibility-changed', async (event) => {
   isOcrOverlayVisible = Boolean(event.payload);
+  document.body.classList.toggle('window-hidden', !isOcrOverlayVisible);
   if (event.payload === true) {
     await startSelectionMode();
   } else {
-    // Если оверлей скрывается, сбрасываем состояние
+    // Если оверлей скрывается, сбрасываем состояние и освобождаем память
     isAltPressed = false;
     document.body.classList.remove('alt-held');
     selectionOverlay.style.display = 'none';
     lensContainer.style.display = 'none';
     document.body.style.pointerEvents = 'none';
+    stopLoader();
     clearCanvas(true);
   }
 });
@@ -342,6 +360,10 @@ function clearCanvas(clearStatus = false) {
   translationContainer.innerHTML = '';
   tooltip.style.opacity = 0;
   if (clearStatus) {
+    currentOcrData = null;
+    for (const key in sentenceTranslationStates) {
+      delete sentenceTranslationStates[key];
+    }
     const modelStatusBadge = document.getElementById('model-status-badge');
     if (modelStatusBadge) {
       modelStatusBadge.style.display = 'none';

@@ -4,172 +4,371 @@
 
 class TtsCacheDB {
     constructor() {
-        this.dbName = "SincProTtsCache_v3";
-        this.legacyDbName = "SincProTtsCache";
-        this.legacyDbNameV2 = "SincProTtsCache_v2";
+        // v4: раздельные хранилища audio_cache и audio_meta + строгие лимиты по МБ и LRU в RAM;
+        // старая база SincProTtsCache_v3 удаляется нативно через deleteDatabase без чтения в V8 RAM,
+        // что автоматически лечит пользователей с раздутым кэшем без OOM при старте.
+        this.dbName = "SincProTtsCache_v4";
+        this.legacyDbNames = [
+            "SincProTtsCache",
+            "SincProTtsCache_v2",
+            "SincProTtsCache_v3"
+        ];
         this.storeName = "audio_cache";
-        this.maxEntries = 1000;
-        this.ttlMs = 3 * 24 * 3600 * 1000; // 3 дня (72 часа)
+        this.metaStoreName = "audio_meta";
+        this.maxEntries = 400;
+        this.maxDbBytes = 150 * 1024 * 1024;          // 150 МБ потолок всей базы IndexedDB
+        this.maxSingleEntryBytes = 10 * 1024 * 1024;  // 10 МБ максимум на одну фразу
+        this.maxMemEntries = 40;                      // Максимум 40 последних фраз в RAM (LRU)
+        this.maxMemBytes = 20 * 1024 * 1024;          // Максимум 20 МБ символов в RAM-кэше
+        this.ttlMs = 3 * 24 * 3600 * 1000;            // 3 дня (72 часа)
+        this.cleanupEveryNWrites = 20;                // Фоновая очистка каждые 20 записей
+        this.touchIntervalMs = 5 * 60 * 1000;         // Обновляем lastUsed не чаще раза в 5 минут
         this.db = null;
-        this.memCache = new Map(); // Мгновенный синхронный кэш в оперативной памяти
+        this.memCache = new Map();                    // LRU: id -> { audio, bytes }
+        this.memCacheBytes = 0;
+        this._writesSinceCleanup = 0;
+        this._cleanupPromise = null;
         this.initPromise = this.init();
     }
 
-    init() {
-        // Удаляем старые базы v1 и v2, в которых могли сохраниться обрезанные фрагменты или мультиязычные голоса v3.5.32
-        try {
-            indexedDB.deleteDatabase(this.legacyDbName);
-            indexedDB.deleteDatabase(this.legacyDbNameV2);
-        } catch (e) {}
+    _estimateAudioBytes(audio) {
+        if (!audio) return 0;
+        if (typeof audio === "string") return audio.length;
+        if (typeof audio.size === "number") return audio.size;
+        if (typeof audio.byteLength === "number") return audio.byteLength;
+        return 0;
+    }
 
-        return new Promise((resolve, reject) => {
-            const request = indexedDB.open(this.dbName, 1);
-            request.onerror = (e) => {
-                console.error("IndexedDB open error:", e);
-                reject(e);
-            };
-            request.onsuccess = (e) => {
-                this.db = e.target.result;
-                resolve(this.db);
-            };
-            request.onupgradeneeded = (e) => {
-                const db = e.target.result;
-                if (!db.objectStoreNames.contains(this.storeName)) {
-                    db.createObjectStore(this.storeName, { keyPath: "id" });
+    _getMemCache(id) {
+        const entry = this.memCache.get(id);
+        if (!entry) return null;
+        // Обновляем позицию в LRU (переносим в конец Map)
+        this.memCache.delete(id);
+        this.memCache.set(id, entry);
+        return entry.audio;
+    }
+
+    _deleteMemCache(id) {
+        const entry = this.memCache.get(id);
+        if (!entry) return;
+        this.memCacheBytes = Math.max(0, this.memCacheBytes - entry.bytes);
+        this.memCache.delete(id);
+    }
+
+    _setMemCache(id, audio) {
+        const bytes = this._estimateAudioBytes(audio);
+        if (bytes <= 0 || bytes > Math.floor(this.maxMemBytes / 2)) {
+            this._deleteMemCache(id);
+            return;
+        }
+        if (this.memCache.has(id)) {
+            this._deleteMemCache(id);
+        }
+        this.memCache.set(id, { audio, bytes });
+        this.memCacheBytes += bytes;
+
+        while (this.memCache.size > this.maxMemEntries || this.memCacheBytes > this.maxMemBytes) {
+            const oldestKey = this.memCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            this._deleteMemCache(oldestKey);
+        }
+    }
+
+    init() {
+        // Нативно удаляем устаревшие базы v1/v2/v3 на уровне LevelDB без загрузки их в V8-кучу
+        for (const legacyName of this.legacyDbNames) {
+            try {
+                if (typeof indexedDB !== "undefined") {
+                    indexedDB.deleteDatabase(legacyName);
                 }
-            };
+            } catch (e) {}
+        }
+
+        if (typeof indexedDB === "undefined") {
+            return Promise.resolve(null);
+        }
+
+        return new Promise((resolve) => {
+            try {
+                const request = indexedDB.open(this.dbName, 1);
+                request.onerror = (e) => {
+                    console.error("[TtsCacheDB] IndexedDB open error:", e);
+                    resolve(null);
+                };
+                request.onsuccess = (e) => {
+                    this.db = e.target.result;
+                    resolve(this.db);
+                };
+                request.onupgradeneeded = (e) => {
+                    const db = e.target.result;
+                    if (!db.objectStoreNames.contains(this.storeName)) {
+                        db.createObjectStore(this.storeName, { keyPath: "id" });
+                    }
+                    if (!db.objectStoreNames.contains(this.metaStoreName)) {
+                        const metaStore = db.createObjectStore(this.metaStoreName, { keyPath: "id" });
+                        metaStore.createIndex("by_lastUsed", "lastUsed", { unique: false });
+                    }
+                };
+            } catch (err) {
+                console.error("[TtsCacheDB] IndexedDB init exception:", err);
+                resolve(null);
+            }
         });
     }
 
     getSync(voice, text) {
         if (!text) return null;
         const id = `${voice}_${text.trim()}`;
-        return this.memCache.get(id) || null;
+        return this._getMemCache(id);
+    }
+
+    _deleteRecordAsync(id) {
+        if (!this.db) return;
+        try {
+            const tx = this.db.transaction([this.storeName, this.metaStoreName], "readwrite");
+            tx.objectStore(this.storeName).delete(id);
+            tx.objectStore(this.metaStoreName).delete(id);
+        } catch (e) {}
+    }
+
+    _touchMetaAsync(id, sizeBytes) {
+        if (!this.db) return;
+        try {
+            const tx = this.db.transaction([this.metaStoreName], "readwrite");
+            tx.objectStore(this.metaStoreName).put({
+                id,
+                lastUsed: Date.now(),
+                sizeBytes
+            });
+        } catch (e) {}
     }
 
     async get(voice, text) {
         if (!text) return null;
         const id = `${voice}_${text.trim()}`;
-        const memHit = this.memCache.get(id);
+        const memHit = this._getMemCache(id);
         if (memHit) return memHit;
 
         await this.initPromise;
         if (!this.db) return null;
         return new Promise((resolve) => {
-            const transaction = this.db.transaction([this.storeName], "readonly");
-            const store = transaction.objectStore(this.storeName);
-            const request = store.get(id);
-            request.onsuccess = (e) => {
-                const record = e.target.result;
-                if (record && record.audio) {
-                    if (Date.now() - (record.lastUsed || 0) > this.ttlMs) {
-                        this.memCache.delete(id);
+            try {
+                const transaction = this.db.transaction([this.storeName], "readonly");
+                const store = transaction.objectStore(this.storeName);
+                const request = store.get(id);
+                request.onsuccess = (e) => {
+                    const record = e.target.result;
+                    if (record && record.audio) {
+                        const now = Date.now();
+                        const lastUsed = record.lastUsed || 0;
+                        if (now - lastUsed > this.ttlMs) {
+                            this._deleteMemCache(id);
+                            this._deleteRecordAsync(id);
+                            resolve(null);
+                            return;
+                        }
+                        const sizeBytes = typeof record.sizeBytes === "number"
+                            ? record.sizeBytes
+                            : this._estimateAudioBytes(record.audio);
+                        this._setMemCache(id, record.audio);
+                        if (now - lastUsed > this.touchIntervalMs) {
+                            this._touchMetaAsync(id, sizeBytes);
+                        }
+                        resolve(record.audio);
+                    } else {
                         resolve(null);
-                        return;
                     }
-                    this.memCache.set(id, record.audio);
-                    resolve(record.audio);
-                } else {
-                    resolve(null);
-                }
-            };
-            request.onerror = () => resolve(null);
+                };
+                request.onerror = () => resolve(null);
+            } catch (err) {
+                resolve(null);
+            }
         });
     }
 
     async set(voice, text, audio) {
         if (!text || !audio) return;
-        const id = `${voice}_${text.trim()}`;
-        this.memCache.set(id, audio);
+        const trimmedText = text.trim();
+        const id = `${voice}_${trimmedText}`;
+        const sizeBytes = this._estimateAudioBytes(audio);
+        this._setMemCache(id, audio);
+
+        if (sizeBytes <= 0 || sizeBytes > this.maxSingleEntryBytes) {
+            console.warn(`[TtsCacheDB] Skipping oversized audio entry (${(sizeBytes / 1024 / 1024).toFixed(1)} MB)`);
+            return;
+        }
 
         await this.initPromise;
         if (!this.db) return;
+        const now = Date.now();
         const record = {
             id,
             voice,
-            text: text.trim(),
             audio,
-            lastUsed: Date.now()
+            lastUsed: now,
+            sizeBytes
         };
-        return new Promise((resolve) => {
-            const transaction = this.db.transaction([this.storeName], "readwrite");
-            const store = transaction.objectStore(this.storeName);
-            const request = store.put(record);
-            request.onsuccess = () => resolve();
-            request.onerror = () => resolve();
+        const metaRecord = {
+            id,
+            lastUsed: now,
+            sizeBytes
+        };
+
+        await new Promise((resolve) => {
+            try {
+                const transaction = this.db.transaction([this.storeName, this.metaStoreName], "readwrite");
+                transaction.objectStore(this.storeName).put(record);
+                transaction.objectStore(this.metaStoreName).put(metaRecord);
+                transaction.oncomplete = () => resolve();
+                transaction.onerror = (e) => {
+                    const errName = e?.target?.error?.name || transaction.error?.name || "";
+                    if (errName === "QuotaExceededError") {
+                        this.cleanOldRecords({ aggressive: true }).catch(() => {});
+                    }
+                    resolve();
+                };
+                transaction.onabort = () => {
+                    const errName = transaction.error?.name || "";
+                    if (errName === "QuotaExceededError") {
+                        this.cleanOldRecords({ aggressive: true }).catch(() => {});
+                    }
+                    resolve();
+                };
+            } catch (err) {
+                if (err && err.name === "QuotaExceededError") {
+                    this.cleanOldRecords({ aggressive: true }).catch(() => {});
+                }
+                resolve();
+            }
         });
+
+        this._writesSinceCleanup++;
+        if (this._writesSinceCleanup >= this.cleanupEveryNWrites) {
+            this._writesSinceCleanup = 0;
+            this.cleanOldRecords().catch(() => {});
+        }
     }
 
     async clearAll() {
         this.memCache.clear();
+        this.memCacheBytes = 0;
+        this._writesSinceCleanup = 0;
         await this.initPromise;
         if (!this.db) return 0;
         return new Promise((resolve) => {
-            const transaction = this.db.transaction([this.storeName], "readwrite");
-            const store = transaction.objectStore(this.storeName);
-            const countReq = store.count();
-            let total = 0;
-            countReq.onsuccess = () => {
-                total = countReq.result || 0;
-            };
-            const clearReq = store.clear();
-            clearReq.onsuccess = () => {
-                console.log(`[TtsCacheDB] Cleared all ${total} cached records`);
-                resolve(total);
-            };
-            clearReq.onerror = () => resolve(0);
+            try {
+                const transaction = this.db.transaction([this.storeName, this.metaStoreName], "readwrite");
+                const store = transaction.objectStore(this.storeName);
+                const metaStore = transaction.objectStore(this.metaStoreName);
+                let total = 0;
+                const countReq = store.count();
+                countReq.onsuccess = () => {
+                    total = countReq.result || 0;
+                };
+                store.clear();
+                metaStore.clear();
+                transaction.oncomplete = () => {
+                    console.log(`[TtsCacheDB] Cleared all ${total} cached records`);
+                    resolve(total);
+                };
+                transaction.onerror = () => resolve(0);
+                transaction.onabort = () => resolve(0);
+            } catch (err) {
+                resolve(0);
+            }
         });
     }
 
-    async cleanOldRecords() {
-        await this.initPromise;
-        if (!this.db) return;
-        const limitTime = Date.now() - this.ttlMs;
-        return new Promise((resolve) => {
-            const transaction = this.db.transaction([this.storeName], "readwrite");
-            const store = transaction.objectStore(this.storeName);
-            const request = store.getAll();
-            request.onsuccess = (e) => {
-                const records = e.target.result || [];
-                let deletedCount = 0;
-                const validRecords = [];
+    async cleanOldRecords(options = {}) {
+        if (this._cleanupPromise) {
+            return this._cleanupPromise;
+        }
 
-                for (const rec of records) {
-                    if (!rec.lastUsed || rec.lastUsed < limitTime) {
-                        store.delete(rec.id);
-                        this.memCache.delete(rec.id);
-                        deletedCount++;
-                    } else {
-                        validRecords.push(rec);
-                    }
-                }
+        const run = async () => {
+            await this.initPromise;
+            if (!this.db) return { deleted: 0, kept: 0, keptBytes: 0 };
 
-                // Если записей больше лимита (1000), удаляем самые старые по LRU
-                if (validRecords.length > this.maxEntries) {
-                    validRecords.sort((a, b) => (a.lastUsed || 0) - (b.lastUsed || 0));
-                    const excess = validRecords.length - this.maxEntries;
-                    for (let i = 0; i < excess; i++) {
-                        store.delete(validRecords[i].id);
-                        this.memCache.delete(validRecords[i].id);
-                        deletedCount++;
-                    }
-                    validRecords.splice(0, excess);
-                }
+            const aggressive = !!options.aggressive;
+            const maxEntries = aggressive ? Math.max(10, Math.floor(this.maxEntries / 2)) : this.maxEntries;
+            const maxBytes = aggressive ? Math.floor(this.maxDbBytes / 2) : this.maxDbBytes;
+            const limitTime = Date.now() - this.ttlMs;
 
-                // Предзагружаем актуальные записи из базы в быстрый RAM-кэш
-                for (const rec of validRecords) {
-                    if (rec.id && rec.audio) {
-                        this.memCache.set(rec.id, rec.audio);
-                    }
-                }
+            return new Promise((resolve) => {
+                try {
+                    const transaction = this.db.transaction([this.storeName, this.metaStoreName], "readwrite");
+                    const audioStore = transaction.objectStore(this.storeName);
+                    const metaStore = transaction.objectStore(this.metaStoreName);
+                    const index = metaStore.index("by_lastUsed");
 
-                if (deletedCount > 0) {
-                    console.log(`[TtsCacheDB] Cleaned ${deletedCount} expired/excess records`);
+                    let deletedCount = 0;
+                    let keptCount = 0;
+                    let keptBytes = 0;
+                    const keptIds = new Set();
+
+                    // Идём курсором ТОЛЬКО по лёгким метаданным (~60 байт/запись) от самых свежих к старым:
+                    // аудио-блобы вообще не загружаются в память V8 и не предзагружаются в memCache!
+                    const cursorReq = index.openCursor(null, "prev");
+                    cursorReq.onsuccess = (e) => {
+                        const cursor = e.target.result;
+                        if (cursor) {
+                            const rec = cursor.value;
+                            const recBytes = (typeof rec.sizeBytes === "number" && rec.sizeBytes > 0) ? rec.sizeBytes : 0;
+                            const isExpired = !rec.lastUsed || rec.lastUsed < limitTime;
+                            const exceedsCount = keptCount >= maxEntries;
+                            const exceedsBytes = keptBytes > 0 && (keptBytes + recBytes > maxBytes);
+
+                            if (isExpired || exceedsCount || exceedsBytes) {
+                                cursor.delete();
+                                audioStore.delete(rec.id);
+                                this._deleteMemCache(rec.id);
+                                deletedCount++;
+                            } else {
+                                keptIds.add(rec.id);
+                                keptCount++;
+                                keptBytes += recBytes;
+                            }
+                            cursor.continue();
+                            return;
+                        }
+
+                        // Дополнительно подчищаем возможные «осиротевшие» ключи в audio_cache через key-only курсор (0 байт аудио в RAM)
+                        if (typeof audioStore.openKeyCursor === "function") {
+                            const keyCursorReq = audioStore.openKeyCursor();
+                            keyCursorReq.onsuccess = (ke) => {
+                                const kCursor = ke.target.result;
+                                if (kCursor) {
+                                    if (!keptIds.has(kCursor.primaryKey)) {
+                                        audioStore.delete(kCursor.primaryKey);
+                                        this._deleteMemCache(kCursor.primaryKey);
+                                        deletedCount++;
+                                    }
+                                    kCursor.continue();
+                                }
+                            };
+                        }
+                    };
+
+                    transaction.oncomplete = () => {
+                        if (deletedCount > 0) {
+                            console.log(
+                                `[TtsCacheDB] Cleaned ${deletedCount} expired/excess records (kept ${keptCount}, ${(keptBytes / 1024 / 1024).toFixed(1)} MB)`
+                            );
+                        }
+                        resolve({ deleted: deletedCount, kept: keptCount, keptBytes });
+                    };
+                    transaction.onerror = () => resolve({ deleted: deletedCount, kept: keptCount, keptBytes });
+                    transaction.onabort = () => resolve({ deleted: deletedCount, kept: keptCount, keptBytes });
+                } catch (err) {
+                    console.warn("[TtsCacheDB] cleanOldRecords failed:", err);
+                    resolve({ deleted: 0, kept: 0, keptBytes: 0 });
                 }
-                resolve();
-            };
-            request.onerror = () => resolve();
+            });
+        };
+
+        this._cleanupPromise = run().finally(() => {
+            this._cleanupPromise = null;
         });
+        return this._cleanupPromise;
     }
 }
 
@@ -191,13 +390,14 @@ class VoiceCore {
         this._forceBypassBuffer = false;
         this._endingTransition = false;
         this._endedTimer = null;
+        this._idleBufferReleaseTimer = null;
         this._failedSentenceIndices = new Set();
         this.currentlyLoading = new Set(); // Набор индексов предложений, находящихся в процессе загрузки
         this.lastNetworkRequestTime = 0; // Время завершения последнего сетевого запроса к Edge TTS
         this.isNetworkFetching = false; // Флаг активного сетевого запроса к Edge TTS
         
         this.cache = new TtsCacheDB();
-        this.cache.cleanOldRecords();
+        this.cache.cleanOldRecords().catch(() => {});
         
         // Настройки по умолчанию
         this.settings = {
@@ -311,6 +511,52 @@ class VoiceCore {
         }
     }
 
+    suspendAudioContext() {
+        try {
+            if (this._audioCtx && this._audioCtx.state === 'running') {
+                this._audioCtx.suspend().catch(() => {});
+            }
+        } catch (_) {}
+    }
+
+    cancelIdleBufferRelease() {
+        if (this._idleBufferReleaseTimer) {
+            clearTimeout(this._idleBufferReleaseTimer);
+            this._idleBufferReleaseTimer = null;
+        }
+    }
+
+    trimPlayedAudioBuffers() {
+        if (!Array.isArray(this.audioBuffers) || this.audioBuffers.length === 0) return;
+        // Оставляем небольшой запас (2 предыдущих предложения) для быстрого шага назад,
+        // а более ранние освобождаем из RAM (они уже безопасно сохранены в IndexedDB SincProTtsCache_v4)
+        const cutoff = this.currentSentenceIndex - 2;
+        if (cutoff <= 0) return;
+        for (let i = 0; i < cutoff && i < this.audioBuffers.length; i++) {
+            if (this.audioBuffers[i] && this.audioBuffers[i] !== "ERROR") {
+                this.audioBuffers[i] = null;
+            }
+            if (this._liveStreamBytesByIndex && this._liveStreamBytesByIndex[i]) {
+                delete this._liveStreamBytesByIndex[i];
+            }
+        }
+    }
+
+    scheduleIdleBufferRelease() {
+        this.cancelIdleBufferRelease();
+        this._idleBufferReleaseTimer = setTimeout(() => {
+            this._idleBufferReleaseTimer = null;
+            if (this.isPlaying || this.isPaused) return;
+            if (Array.isArray(this.audioBuffers) && this.audioBuffers.length > 0) {
+                for (let i = 0; i < this.audioBuffers.length; i++) {
+                    this.audioBuffers[i] = null;
+                }
+            }
+            this._liveStreamBytesByIndex = {};
+            this.currentlyLoading.clear();
+        }, 30_000);
+    }
+
     applyEffectiveVolume(vol) {
         const clamped = Math.max(0, Math.min(2.0, isNaN(vol) ? 1.0 : parseFloat(vol)));
         this.settings.volume = clamped;
@@ -329,7 +575,8 @@ class VoiceCore {
     log(message) {
         const msg = `[VoiceCore] ${message}`;
         console.log(msg);
-        if (window.__TAURI__) {
+        // Отправляем в Rust IPC только реальные ошибки/предупреждения, чтобы не создавать лишний IPC-трафик
+        if (window.__TAURI__ && /error|failed|rejection|warning/i.test(msg)) {
             window.__TAURI__.core.invoke('write_js_log', { log: msg }).catch(()=>{});
         }
     }
@@ -563,26 +810,36 @@ class VoiceCore {
     async loadCachedSentences(startIndex = 0) {
         const currentBuffersRef = this.audioBuffers;
         const cacheVoiceKey = this.getCacheVoiceKey();
-        const BATCH_SIZE = 10;
+        const BATCH_SIZE = 6;
+        // Подгружаем из IndexedDB только скользящее окно вперёд (до 12 предложений и 10 МБ),
+        // чтобы длинные тексты не раздували RAM десятками мегабайт base64 WAV сразу при загрузке
+        const MAX_PRELOAD_WINDOW = 12;
+        const MAX_PRELOAD_BYTES = 10 * 1024 * 1024;
+        const windowEnd = Math.min(this.sentences.length, startIndex + MAX_PRELOAD_WINDOW);
+        let preloadedBytes = 0;
 
-        // Проверяем кэш порциями в IndexedDB и синхронном memCache
-        for (let batchStart = startIndex; batchStart < this.sentences.length; batchStart += BATCH_SIZE) {
-            if (this.audioBuffers !== currentBuffersRef) return;
-            const end = Math.min(batchStart + BATCH_SIZE, this.sentences.length);
+        for (let batchStart = startIndex; batchStart < windowEnd; batchStart += BATCH_SIZE) {
+            if (this.audioBuffers !== currentBuffersRef || preloadedBytes >= MAX_PRELOAD_BYTES) break;
+            const end = Math.min(batchStart + BATCH_SIZE, windowEnd);
             const batchPromises = [];
             for (let i = batchStart; i < end; i++) {
-                if (currentBuffersRef[i]) continue;
+                if (currentBuffersRef[i]) {
+                    preloadedBytes += currentBuffersRef[i].length;
+                    continue;
+                }
                 const sentence = this.sentences[i];
                 const syncHit = this.cache.getSync(cacheVoiceKey, sentence);
                 if (syncHit) {
                     this.audioBuffers[i] = syncHit;
+                    preloadedBytes += syncHit.length;
                     continue;
                 }
                 batchPromises.push((async () => {
                     try {
                         const cachedAudio = await this.cache.get(cacheVoiceKey, sentence);
-                        if (cachedAudio && this.audioBuffers === currentBuffersRef) {
+                        if (cachedAudio && this.audioBuffers === currentBuffersRef && preloadedBytes < MAX_PRELOAD_BYTES) {
                             this.audioBuffers[i] = cachedAudio;
+                            preloadedBytes += cachedAudio.length;
                         }
                     } catch (e) {
                         this.log(`Failed to check cache for sentence ${i}: ${e}`);
@@ -662,6 +919,7 @@ class VoiceCore {
     }
 
     preparePlayback() {
+        this.cancelIdleBufferRelease();
         if (this._endedTimer) {
             clearTimeout(this._endedTimer);
             this._endedTimer = null;
@@ -710,6 +968,7 @@ class VoiceCore {
     }
 
     loadText(text, autoPlay = false) {
+        this.cancelIdleBufferRelease();
         // Сохраняем уже загруженные в память аудио-буферы от предыдущего состояния на случай повторного запуска
         const prevBuffersBySentence = new Map();
         if (Array.isArray(this.sentences) && Array.isArray(this.audioBuffers)) {
@@ -1004,6 +1263,7 @@ class VoiceCore {
 
     seek(index) {
         if (index >= 0 && index < this.sentences.length) {
+            this.cancelIdleBufferRelease();
             this.log(`seek() called to index ${index}`);
             if (this._endedTimer) {
                 clearTimeout(this._endedTimer);
@@ -1041,6 +1301,7 @@ class VoiceCore {
     }
 
     forcePlay(shouldBroadcast = true) {
+        this.cancelIdleBufferRelease();
         this.log('forcePlay() called — bypassing start buffer wait');
         if (this.sentences.length === 0) {
             return;
@@ -1059,6 +1320,7 @@ class VoiceCore {
     }
 
     async play(shouldBroadcast = true) {
+        this.cancelIdleBufferRelease();
         this.log('play() called, sentences=' + this.sentences.length + ', isPlaying=' + this.isPlaying + ', isPrebuffering=' + this.isPrebuffering);
         if (this.sentences.length === 0) {
             this.stop(shouldBroadcast); 
@@ -1130,6 +1392,7 @@ class VoiceCore {
         this.isPaused = true;
         this.isPrebuffering = false;
         this.audioElement.pause();
+        this.suspendAudioContext();
         this.notifyState();
         if (shouldBroadcast) {
             this.broadcastState('pause');
@@ -1155,11 +1418,15 @@ class VoiceCore {
         this.currentQueueId = null;
         this.audioElement.pause();
         this.audioElement.removeAttribute('src'); // Правильное удаление ресурса
-        this.currentSentenceIndex = 0; // Сброс позиции к началу, но сохраняем уже скачанные audioBuffers в памяти!
+        try { this.audioElement.load(); } catch (_) {} // Освобождаем внутренний декодер/буфер Chromium
+        this.suspendAudioContext();
+        this.currentSentenceIndex = 0;
         this.currentlyLoading.clear();
         if (this._failedSentenceIndices) {
             this._failedSentenceIndices.clear();
         }
+        // Планируем мягкую очистку RAM-буферов через 30с простоя (аудио уже кэшировано в IndexedDB SincProTtsCache_v4)
+        this.scheduleIdleBufferRelease();
         this.notifyState();
         if (this.sentences.length > 0) {
             this.updateProgress();
@@ -1268,6 +1535,7 @@ class VoiceCore {
                 }
             });
             // Убеждаемся, что пока играет текущее предложение, фоновая очередь подгружает окно вперёд
+            this.trimPlayedAudioBuffers();
             this.startPrefetchQueue();
         } else {
             this.log('playCurrentSentence() - buffer not ready, ensuring prefetch queue is active and waiting...');
@@ -1474,7 +1742,7 @@ class VoiceCore {
         for (let i = 0; i < this.sentences.length; i++) {
             const sLen = (this.sentences[i] || '').length;
             totalChars += sLen;
-            if (this.audioBuffers[i] && this.audioBuffers[i] !== "ERROR") {
+            if (i < this.currentSentenceIndex || (this.audioBuffers[i] && this.audioBuffers[i] !== "ERROR")) {
                 bufferedChars += sLen;
             } else if (this._liveStreamBytesByIndex && this._liveStreamBytesByIndex[i] > 0) {
                 // Плавное отображение live-потока Gemini (примерно 3600 байт PCM на 1 символ текста)

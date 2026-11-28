@@ -185,12 +185,27 @@
       }
 
       btnClose.addEventListener('click', () => {
+        document.body.classList.add('window-hidden');
         if (appWindow) {
           appWindow.hide();
         } else {
           window.close();
         }
       });
+
+      document.body.classList.add('window-hidden');
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) document.body.classList.add('window-hidden');
+      });
+      if (window.__TAURI__) {
+        window.__TAURI__.event.listen('window-visibility', (event) => {
+          const vis = !!(event && event.payload && event.payload.visible);
+          document.body.classList.toggle('window-hidden', !vis);
+        });
+        window.__TAURI__.event.listen('set-result-text', () => {
+          document.body.classList.remove('window-hidden');
+        });
+      }
 
       btnCopy.addEventListener('click', async () => {
         const text = resultText.value;
